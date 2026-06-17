@@ -8,8 +8,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"strconv"
-	"strings"
 
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -94,20 +92,38 @@ func (ps *probabilitySampler) Description() string {
 //
 //nolint:revive // revive complains about stutter of `x.ProbabilitySampler`
 func ProbabilitySampler(probability float64) sdktrace.Sampler {
+	threshold, thkv, ok := thresholdForProbability(probability)
+	if !ok {
+		return sdktrace.NeverSample()
+	}
+	descProb := probability
+	if descProb > 1 {
+		descProb = 1
+	}
+	return &probabilitySampler{
+		threshold:   threshold,
+		thkv:        thkv,
+		description: fmt.Sprintf("ProbabilitySampler{%g}", descProb),
+	}
+}
+
+// thresholdForProbability converts a sampling probability into the OTEP-250
+// rejection threshold and its trimmed "th:" tracestate sub-value.
+//
+// ok is false when probability is NaN or smaller than 1/2^56 (the
+// non-probabilistic NeverSample path). A probability of exactly 1.0 returns
+// threshold=0 and thkv="th:0".
+func thresholdForProbability(probability float64) (threshold uint64, thkv string, ok bool) {
 	const (
 		maxp  = 14
 		defp  = defaultSamplingPrecision
 		hbits = 4
 	)
 	if probability >= 1.0 {
-		return &probabilitySampler{
-			threshold:   0,
-			thkv:        "th:0",
-			description: "ProbabilitySampler{1}",
-		}
+		return 0, "th:0", true
 	}
 	if math.IsNaN(probability) || probability < probabilityZeroThreshold {
-		return sdktrace.NeverSample()
+		return 0, "", false
 	}
 
 	_, expF := math.Frexp(probability)
@@ -115,7 +131,7 @@ func ProbabilitySampler(probability float64) sdktrace.Sampler {
 	precision := min(maxp, max(defp+expF/-hbits, defp+expR/-hbits))
 
 	scaled := uint64(math.Round(probability * float64(maxAdjustedCount)))
-	threshold := maxAdjustedCount - scaled
+	threshold = maxAdjustedCount - scaled
 
 	if shift := hbits * (maxp - precision); shift != 0 {
 		half := uint64(1) << (shift - 1)
@@ -124,10 +140,5 @@ func ProbabilitySampler(probability float64) sdktrace.Sampler {
 		threshold <<= shift
 	}
 
-	tvalue := strings.TrimRight(strconv.FormatUint(maxAdjustedCount+threshold, 16)[1:], "0")
-	return &probabilitySampler{
-		threshold:   threshold,
-		thkv:        "th:" + tvalue,
-		description: fmt.Sprintf("ProbabilitySampler{%g}", probability),
-	}
+	return threshold, encodeThreshold(threshold), true
 }
